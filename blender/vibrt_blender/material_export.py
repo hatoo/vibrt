@@ -3278,6 +3278,29 @@ def _from_hair(node, writer, textures, *, context=None) -> dict:
     return p
 
 
+def _apply_legacy_color(params, socket, writer, textures, *, context):
+    """Resolve the image-chain or constant policy used by legacy specular BSDFs."""
+    image, chain = _socket_linked_image_with_chain(socket, context=context)
+    if image is not None:
+        params["base_color_tex"] = export_image_texture(
+            image, writer, textures, "srgb", chain=chain, context=context)
+        params["base_color"] = [1.0, 1.0, 1.0]
+    else:
+        params["base_color"] = _socket_rgb(socket)
+
+
+def _apply_legacy_roughness(params, socket, writer, textures, *, context):
+    """A texture supplies roughness directly; otherwise use the socket value."""
+    if socket is None:
+        return
+    texture = _export_linked_scalar_texture(socket, writer, textures, context=context)
+    if texture is not None:
+        params["roughness_tex"] = texture
+        params["roughness"] = 1.0
+    else:
+        params["roughness"] = _socket_f(socket)
+
+
 def _from_glossy(node, writer, textures, *, context=None) -> dict:
     if context is None:
         context = ExportContext()
@@ -3291,19 +3314,8 @@ def _from_glossy(node, writer, textures, *, context=None) -> dict:
     # which over-brightens dark Glossy materials (BMWBlack on the bmw27
     # car body was visibly too bright vs Cycles).
     p["pure_glossy"] = True
-    img, chain = _socket_linked_image_with_chain(node.inputs["Color"], context=context)
-    if img is not None:
-        p["base_color_tex"] = export_image_texture(img, writer, textures, "srgb", chain=chain, context=context)
-        p["base_color"] = [1.0, 1.0, 1.0]
-    else:
-        p["base_color"] = _socket_rgb(node.inputs["Color"])
-    if "Roughness" in node.inputs:
-        tex = _export_linked_scalar_texture(node.inputs["Roughness"], writer, textures, context=context)
-        if tex is not None:
-            p["roughness_tex"] = tex
-            p["roughness"] = 1.0
-        else:
-            p["roughness"] = _socket_f(node.inputs["Roughness"])
+    _apply_legacy_color(p, node.inputs["Color"], writer, textures, context=context)
+    _apply_legacy_roughness(p, node.inputs.get("Roughness"), writer, textures, context=context)
     if "Anisotropy" in node.inputs:
         a = _warn_linked_scalar(node, "Anisotropy", context=context)
         if a != 0.0:
@@ -3323,19 +3335,8 @@ def _from_glass(node, writer, textures, *, context=None) -> dict:
     p["transmission"] = 1.0
     if "IOR" in node.inputs:
         p["ior"] = _warn_linked_scalar(node, "IOR", context=context)
-    img, chain = _socket_linked_image_with_chain(node.inputs["Color"], context=context)
-    if img is not None:
-        p["base_color_tex"] = export_image_texture(img, writer, textures, "srgb", chain=chain, context=context)
-        p["base_color"] = [1.0, 1.0, 1.0]
-    else:
-        p["base_color"] = _socket_rgb(node.inputs["Color"])
-    if "Roughness" in node.inputs:
-        tex = _export_linked_scalar_texture(node.inputs["Roughness"], writer, textures, context=context)
-        if tex is not None:
-            p["roughness_tex"] = tex
-            p["roughness"] = 1.0
-        else:
-            p["roughness"] = _socket_f(node.inputs["Roughness"])
+    _apply_legacy_color(p, node.inputs["Color"], writer, textures, context=context)
+    _apply_legacy_roughness(p, node.inputs.get("Roughness"), writer, textures, context=context)
     # Honour the Normal input — pabellon's `water` material drives this
     # from a Bump node sampling a noise texture, which is what gives
     # Cycles its rippled-water reflections. Without the bump the water
@@ -3352,19 +3353,8 @@ def _from_refraction(node, writer, textures, *, context=None) -> dict:
     p["metallic"] = 0.0
     if "IOR" in node.inputs:
         p["ior"] = _warn_linked_scalar(node, "IOR", context=context)
-    img, chain = _socket_linked_image_with_chain(node.inputs["Color"], context=context)
-    if img is not None:
-        p["base_color_tex"] = export_image_texture(img, writer, textures, "srgb", chain=chain, context=context)
-        p["base_color"] = [1.0, 1.0, 1.0]
-    else:
-        p["base_color"] = _socket_rgb(node.inputs["Color"])
-    if "Roughness" in node.inputs:
-        tex = _export_linked_scalar_texture(node.inputs["Roughness"], writer, textures, context=context)
-        if tex is not None:
-            p["roughness_tex"] = tex
-            p["roughness"] = 1.0
-        else:
-            p["roughness"] = _socket_f(node.inputs["Roughness"])
+    _apply_legacy_color(p, node.inputs["Color"], writer, textures, context=context)
+    _apply_legacy_roughness(p, node.inputs.get("Roughness"), writer, textures, context=context)
     return p
 
 

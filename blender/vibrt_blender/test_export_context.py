@@ -45,6 +45,46 @@ class Image:
 
 
 class ExportContextTests(unittest.TestCase):
+    def test_legacy_specular_inputs_preserve_texture_and_constant_policies(self):
+        color = types.SimpleNamespace(default_value=(0.2, 0.3, 0.4, 1), is_linked=False)
+        roughness = types.SimpleNamespace(default_value=0.35, is_linked=False)
+        node = types.SimpleNamespace(inputs={"Color": color, "Roughness": roughness})
+        converters = (materials._from_glossy, materials._from_glass, materials._from_refraction)
+        for converter in converters:
+            for textured in (False, True):
+                with self.subTest(converter=converter.__name__, textured=textured):
+                    context = ExportContext()
+                    image, chain = object(), object()
+                    with patch.object(materials, "_socket_linked_image_with_chain",
+                                      return_value=(image, chain) if textured else (None, None)), \
+                         patch.object(materials, "export_image_texture", return_value=7) as export, \
+                         patch.object(materials, "_export_linked_scalar_texture",
+                                      return_value=9 if textured else None):
+                        result = converter(node, None, [], context=context)
+                    self.assertEqual(result["base_color"], [1, 1, 1] if textured else [0.2, 0.3, 0.4])
+                    self.assertEqual(result["roughness"], 1.0 if textured else 0.35)
+                    if textured:
+                        self.assertEqual(result["base_color_tex"], 7)
+                        self.assertEqual(result["roughness_tex"], 9)
+                        export.assert_called_once_with(image, None, [], "srgb", chain=chain, context=context)
+                    else:
+                        self.assertNotIn("base_color_tex", result)
+                        self.assertNotIn("roughness_tex", result)
+                        export.assert_not_called()
+                    if converter is materials._from_glossy:
+                        self.assertTrue(result["pure_glossy"])
+                        self.assertEqual(result["metallic"], 1.0)
+                    else:
+                        self.assertEqual(result["transmission"], 1.0)
+
+    def test_legacy_specular_missing_roughness_preserves_default(self):
+        color = types.SimpleNamespace(default_value=(0.2, 0.3, 0.4, 1), is_linked=False)
+        node = types.SimpleNamespace(inputs={"Color": color})
+        for converter in (materials._from_glossy, materials._from_glass, materials._from_refraction):
+            with self.subTest(converter=converter.__name__):
+                result = converter(node, None, [])
+                self.assertEqual(result["roughness"], materials._default_params()["roughness"])
+
     def test_legacy_hair_preserves_reflection_and_transmission(self):
         color = types.SimpleNamespace(default_value=(0.2, 0.3, 0.4, 1), is_linked=False)
         for component, expected in (("Reflection", 0), ("Transmission", 1)):
