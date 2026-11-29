@@ -177,8 +177,8 @@ struct MaterialEval {
   float3 Ng; // geometric normal (for shadow-terminator term)
   float3 T;  // rotated by tangent_rotation for anisotropy
   float3 B;
-  float specular_ior_level, anisotropy, tangent_rotation;
-  float coat_weight, coat_roughness, coat_ior;
+  float specular_ior_level;
+  float coat_weight, coat_ior;
   float sheen_weight, sheen_roughness, sss_weight, translucent_weight;
   float hair_offset, hair_roughness_u, hair_roughness_v, alpha_blend;
   float3 sheen_tint, sss_radius;
@@ -188,8 +188,10 @@ struct MaterialEval {
   float sss_scale, sss_ior, sss_anisotropy;
   bool sss_exit;
 #endif
-#if VIBRT_CLOSURE_TYPES
+#if (VIBRT_CLOSURE_TYPES & ((1u << 1) | (1u << 2)))
   float toon_size, toon_smooth;
+#endif
+#if (VIBRT_CLOSURE_TYPES & (1u << 4))
   float3 portal_position, portal_direction;
 #endif
 #if (VIBRT_CLOSURE_TYPES & (1u << 5))
@@ -278,15 +280,23 @@ struct ShaderEvalCache {
   float3 normal, tangent;
 };
 
+static __forceinline__ __device__ unsigned long long shader_outputs(const PrincipledGpu *m) {
+  // The host includes surface, closure-child, AOV and volume graphs in this
+  // union. Constant bits let NVRTC omit unused material-output branches.
+  return m->shader_outputs & VIBRT_SHADER_OUTPUTS;
+}
+
 static __device__ __noinline__ MaterialEval eval_material_one(const PathVertex &v,
                                                   PrincipledGpu *m,
                                                   ShaderEvalCache &cache,
                                                   float min_alpha = 0.0f) {
   MaterialEval e;
   e.mat = m;
-#if VIBRT_CLOSURE_TYPES
+#if (VIBRT_CLOSURE_TYPES & ((1u << 1) | (1u << 2)))
   e.toon_size = 0.5f;
   e.toon_smooth = 0;
+#endif
+#if (VIBRT_CLOSURE_TYPES & (1u << 4))
   e.portal_position = v.P;
   e.portal_direction = -v.incoming;
 #endif
@@ -304,8 +314,11 @@ static __device__ __noinline__ MaterialEval eval_material_one(const PathVertex &
   e.ior = m->ior;
   e.transmission = m->transmission;
   e.emission = make_f3(m->emission);
-  e.specular_ior_level=m->specular_ior_level;e.anisotropy=m->anisotropy;e.tangent_rotation=m->tangent_rotation;
-  e.coat_weight=m->coat_weight;e.coat_roughness=m->coat_roughness;e.coat_ior=m->coat_ior;
+  e.specular_ior_level=m->specular_ior_level;
+  // Only the derived frame and roughness values survive material evaluation.
+  float anisotropy=m->anisotropy, tangent_rotation=m->tangent_rotation;
+  float coat_roughness=m->coat_roughness;
+  e.coat_weight=m->coat_weight;e.coat_ior=m->coat_ior;
   e.sheen_weight=m->sheen_weight;e.sheen_roughness=m->sheen_roughness;e.sheen_tint=make_f3(m->sheen_tint);
   e.sss_weight=m->sss_weight;e.sss_radius=make_f3(m->sss_radius);e.translucent_weight=m->translucent_weight;
 #if (VIBRT_CLOSURE_TYPES & (1u << 7))
@@ -364,7 +377,7 @@ static __device__ __noinline__ MaterialEval eval_material_one(const PathVertex &
     vibrt_cycles::float4 *out=cache.outputs;
     bool cached=cache.nodes==m->shader_nodes;
     if(!cached)evaluate_shader(m,v,out);
-    unsigned long long mask = m->shader_outputs;
+    unsigned long long mask = shader_outputs(m);
 #define GRAPH_SCALAR(I, F)                                                     \
   if (mask & (1ull << I))                                                      \
   e.F = out[I].x
@@ -373,9 +386,11 @@ static __device__ __noinline__ MaterialEval eval_material_one(const PathVertex &
   e.F = make_float3(out[I].x, out[I].y, out[I].z)
     GRAPH_COLOR(0,base_color);GRAPH_SCALAR(1,roughness);GRAPH_SCALAR(2,metallic);GRAPH_SCALAR(3,ior);
     GRAPH_SCALAR(4,transmission);GRAPH_COLOR(5,emission);if(mask&(1u<<6))e.emission=e.emission*out[6].x;
-    GRAPH_SCALAR(7,alpha_blend);GRAPH_SCALAR(8,specular_ior_level);GRAPH_SCALAR(9,anisotropy);
-    if(mask&(1u<<10))e.tangent_rotation=out[10].x*6.283185307179586f;
-    GRAPH_SCALAR(11,coat_weight);GRAPH_SCALAR(12,coat_roughness);GRAPH_SCALAR(13,coat_ior);
+    GRAPH_SCALAR(7,alpha_blend);GRAPH_SCALAR(8,specular_ior_level);
+    if(mask&(1u<<9))anisotropy=out[9].x;
+    if(mask&(1u<<10))tangent_rotation=out[10].x*6.283185307179586f;
+    GRAPH_SCALAR(11,coat_weight);GRAPH_SCALAR(13,coat_ior);
+    if(mask&(1u<<12))coat_roughness=out[12].x;
     GRAPH_SCALAR(14,sheen_weight);GRAPH_SCALAR(15,sheen_roughness);GRAPH_COLOR(16,sheen_tint);
     GRAPH_SCALAR(17,sss_weight);GRAPH_COLOR(18,sss_radius);GRAPH_SCALAR(19,translucent_weight);
     GRAPH_SCALAR(20,hair_offset);GRAPH_SCALAR(21,hair_roughness_u);GRAPH_SCALAR(22,hair_roughness_v);
@@ -386,7 +401,7 @@ static __device__ __noinline__ MaterialEval eval_material_one(const PathVertex &
     GRAPH_COLOR(48, conductor_k);
     GRAPH_SCALAR(49, diffuse_roughness);
 #endif
-#if (VIBRT_CLOSURE_TYPES & (1u << 7))
+#if (VIBRT_CLOSURE_TYPES & (1u << 7)) && VIBRT_SHADER_OUTPUT_COUNT > 32
     GRAPH_SCALAR(41, sss_scale);
     GRAPH_SCALAR(42, sss_ior);
     GRAPH_SCALAR(43, sss_anisotropy);
@@ -445,11 +460,13 @@ static __device__ __noinline__ MaterialEval eval_material_one(const PathVertex &
 #endif
     }
 #endif
-#if VIBRT_CLOSURE_TYPES && VIBRT_SHADER_OUTPUT_COUNT > 32
+#if (VIBRT_CLOSURE_TYPES & ((1u << 1) | (1u << 2))) && VIBRT_SHADER_OUTPUT_COUNT > 32
     if (mask & (1ull << 32))
       e.toon_size = out[32].x;
     if (mask & (1ull << 33))
       e.toon_smooth = out[33].x;
+#endif
+#if (VIBRT_CLOSURE_TYPES & (1u << 4)) && VIBRT_SHADER_OUTPUT_COUNT > 32
     if (mask & (1ull << 34))
       e.portal_position = make_float3(out[34].x, out[34].y, out[34].z);
     if (mask & (1ull << 35)) {
@@ -555,7 +572,7 @@ static __device__ __noinline__ MaterialEval eval_material_one(const PathVertex &
     e.T = normalize3(graph_tangent);
 
   // Cycles uses a distinct roughness remapping for the standalone Glossy node.
-  float aniso = fminf(fmaxf(e.anisotropy, -0.99f), 0.99f);
+  float aniso = fminf(fmaxf(anisotropy, -0.99f), 0.99f);
   if (m->surface_model == vibrt_surface::GLOSSY || (!m->surface_model && m->pure_glossy)) {
     float aspect = 1 - fabsf(aniso);
     e.alpha_x = aniso < 0 ? e.alpha / aspect : e.alpha * aspect;
@@ -574,11 +591,11 @@ static __device__ __noinline__ MaterialEval eval_material_one(const PathVertex &
   // pool's surface into a sharper cone than the path has already
   // sampled. Same min_alpha as the main lobe — Cycles' filter_glossy
   // is a single state shared across all glossy lobes.
-  e.coat_alpha = e.coat_roughness * e.coat_roughness;
+  e.coat_alpha = coat_roughness * coat_roughness;
   if (min_alpha > e.coat_alpha)
     e.coat_alpha = min_alpha;
   // Tangent rotation around Ns.
-  float rot = e.tangent_rotation;
+  float rot = tangent_rotation;
   if (rot != 0.0f) {
     float c = cosf(rot);
     float s = sinf(rot);
@@ -605,7 +622,7 @@ static __device__ __noinline__ MaterialEval eval_material_one(const PathVertex &
 // things like edge-wear blends or multi-material decals.
 static __device__ float compute_level_mix_fac(PrincipledGpu *m, const PathVertex &v,
                                               float NoV) {
-  if (m->shader_outputs & (1u << 23)) {
+  if (shader_outputs(m) & (1u << 23)) {
     vibrt_cycles::float4 out[VIBRT_SHADER_OUTPUT_COUNT];
     evaluate_shader(m, v, out, vibrt_shader::EVAL_MIX);
     return fminf(fmaxf(out[23].x, 0.0f), 1.0f);
@@ -765,7 +782,7 @@ static __device__ vibrt_cycles::HairBsdf classic_hair(const MaterialEval &e) {
     vibrt_cycles::bsdf_hair_reflection_setup(&hair);
   return hair;
 }
-#if VIBRT_CLOSURE_TYPES
+#if (VIBRT_CLOSURE_TYPES & ((1u << 1) | (1u << 2)))
 static __device__ vibrt_cycles::ToonBsdf toon_closure(const MaterialEval &e) {
   vibrt_cycles::ToonBsdf toon = {};
   toon.N = cycles_vector(e.Ns);
@@ -863,6 +880,7 @@ static __device__ __noinline__ BsdfEval eval_bsdf_one(const MaterialEval &e, flo
     return r;
 #if VIBRT_CLOSURE_TYPES
   if (e.mat->closure_type) {
+#if (VIBRT_CLOSURE_TYPES & ((1u << 1) | (1u << 2)))
     if (e.mat->closure_type <= 2) {
       auto toon = toon_closure(e);
       auto *sc = reinterpret_cast<const vibrt_cycles::ShaderClosure *>(&toon);
@@ -873,6 +891,7 @@ static __device__ __noinline__ BsdfEval eval_bsdf_one(const MaterialEval &e, flo
                                                              cycles_vector(wi), &r.pdf);
       r.f = e.base_color * make_float3(value.x, value.y, value.z);
     }
+#endif
     return r;
   }
 #endif
@@ -999,6 +1018,7 @@ static __device__ __noinline__ BsdfDirectionSample sample_bsdf_direction(const M
     return s;
 #if VIBRT_CLOSURE_TYPES
   if (e.mat->closure_type) {
+#if (VIBRT_CLOSURE_TYPES & ((1u << 1) | (1u << 2)))
     if (e.mat->closure_type <= 2) {
       auto toon = toon_closure(e);
       auto *sc = reinterpret_cast<const vibrt_cycles::ShaderClosure *>(&toon);
@@ -1018,6 +1038,7 @@ static __device__ __noinline__ BsdfDirectionSample sample_bsdf_direction(const M
       s.sampled_pdf = pdf;
       s.weighted_sample = true;
     }
+#endif
     return s;
   }
 #endif
@@ -1282,7 +1303,7 @@ static __device__ __noinline__ float4 emission_alpha_impl(const PathVertex &v,bo
     // samples and visible hits; evaluating emission alone skips coat/sheen.
     if (include_emission && !m->surface_model && !m->pure_diffuse && !m->pure_glossy &&
         (m->coat_weight > 0 || m->sheen_weight > 0 ||
-         (m->shader_outputs & ((1ull << 11) | (1ull << 14))))) {
+         (shader_outputs(m) & ((1ull << 11) | (1ull << 14))))) {
       ShaderEvalCache cache{};
       MaterialEval material = eval_material_one(v, m, cache);
       emission = emission + material.emission * e.w;
@@ -1292,14 +1313,14 @@ static __device__ __noinline__ float4 emission_alpha_impl(const PathVertex &v,bo
     float3 em=make_f3(m->emission);float alpha=m->alpha_blend;
     if(include_emission&&m->emission_tex){const float *M=m->uv_transform;float2 uv=make_float2(M[0]*v.uv.x+M[1]*v.uv.y+M[2],M[3]*v.uv.x+M[4]*v.uv.y+M[5]);em=em*sample_rgba(m->emission_tex,m->emission_tex_w,m->emission_tex_h,m->emission_tex_channels,uv);}
     unsigned int outputs=(1u<<7)|(include_emission?((1u<<5)|(1u<<6)):0);
-    if (m->shader_outputs & outputs) {
+    if (shader_outputs(m) & outputs) {
       vibrt_cycles::float4 out[VIBRT_SHADER_OUTPUT_COUNT];
       evaluate_shader(m, v, out,
                       vibrt_shader::EVAL_ALPHA |
                           (include_emission ? vibrt_shader::EVAL_EMISSION : 0));
-      if(include_emission&&(m->shader_outputs&(1u<<5)))em=make_float3(out[5].x,out[5].y,out[5].z);
-      if(include_emission&&(m->shader_outputs&(1u<<6)))em=em*out[6].x;
-      if(m->shader_outputs&(1u<<7))alpha=fminf(fmaxf(out[7].x,0.0f),1.0f);
+      if(include_emission&&(shader_outputs(m)&(1u<<5)))em=make_float3(out[5].x,out[5].y,out[5].z);
+      if(include_emission&&(shader_outputs(m)&(1u<<6)))em=em*out[6].x;
+      if(shader_outputs(m)&(1u<<7))alpha=fminf(fmaxf(out[7].x,0.0f),1.0f);
     }
     emission=emission+em*(e.w*alpha);transparent+=e.w*(1-alpha);
   }
