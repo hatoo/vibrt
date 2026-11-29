@@ -1,6 +1,7 @@
 //! Per-render image buffers, sample scheduling, denoising and readback.
 use super::{
     gpu_scene::GpuScene,
+    job_buffers::JobBuffers,
     sample_batches::{SampleBatches, MAX_BATCH_SAMPLES},
     types::{RenderOptions, RenderOutput},
     upload::*,
@@ -54,79 +55,11 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
                 Default::default(),
             ),
         };
-        // --- Image buffer (float4 per pixel) ---
         let pixel_count = (render_settings.width * render_settings.height) as usize;
-        let d_image: CudaSlice<f32> = stream.alloc_zeros(pixel_count * 4).cuda()?;
-        let d_aovs = if scene.aov_count() == 0 {
-            None
-        } else {
-            Some(
-                stream
-                    .alloc_zeros::<f32>(pixel_count * 4 * scene.aov_count())
-                    .cuda()?,
-            )
-        };
+        let buffers = JobBuffers::new(&stream, &render_settings, opts.denoise, scene.aov_count())?;
         let progressive = progress.wants_preview();
-        // Keep one sample per launch: a long per-pixel loop leaves the GPU waiting
-        // for the slowest paths. Queue short groups of launches between CPU waits.
-        let d_accumulation: Option<CudaSlice<f32>> = if render_settings.spp > 1 {
-            Some(stream.alloc_zeros(pixel_count * 4).cuda()?)
-        } else {
-            None
-        };
-
-        // Denoiser guide AOVs: allocated (float3 per pixel) only when --denoise.
-        let d_albedo: Option<CudaSlice<f32>> = if opts.denoise {
-            Some(stream.alloc_zeros(pixel_count * 3).cuda()?)
-        } else {
-            None
-        };
-        let d_normal: Option<CudaSlice<f32>> = if opts.denoise {
-            Some(stream.alloc_zeros(pixel_count * 3).cuda()?)
-        } else {
-            None
-        };
-        let albedo_aov = d_albedo.as_ref().map_or(0, |s| dptr_f32(s, &stream));
-        let normal_aov = d_normal.as_ref().map_or(0, |s| dptr_f32(s, &stream));
-
-        // Per-pixel primary-ray hit distance. Always allocated; consumed by
-        // the addon to populate Mist / Z passes for the compositor.
-        let d_depth: CudaSlice<f32> = stream.alloc_zeros(pixel_count).cuda()?;
-        let depth_aov = dptr_f32(&d_depth, &stream);
-
-        // Single u32 counter for the camera-ray back-face skip's exhausted-cap
-        // event (see trace_path in devicecode.cu). Always allocated so the
-        // kernel never has to null-check the pointer; the host warns after
-        // the render if it came back non-zero.
-        let d_back_face_warn: CudaSlice<u32> = stream.alloc_zeros(1).cuda()?;
-        let primary_back_face_skip_exhausted = dptr_u32(&d_back_face_warn, &stream);
-
         let mut lp = scene.launch_params(render_settings);
-        let d_adaptive: Option<CudaSlice<f32>> = if render_settings.use_adaptive_sampling {
-            Some(stream.alloc_zeros(pixel_count * 9).cuda()?)
-        } else {
-            None
-        };
-        lp.adaptive_buffer = d_adaptive.as_ref().map_or(0, |s| dptr_f32(s, &stream));
-        let threshold = if render_settings.adaptive_threshold > 0.0 {
-            render_settings.adaptive_threshold
-        } else {
-            (1.0 / render_settings.spp as f32).max(0.001)
-        };
-        lp.adaptive_threshold = threshold * 5.0;
-        lp.adaptive_min_samples = if render_settings.adaptive_min_samples == 0 {
-            (16.0 / threshold.powf(0.3)).ceil() as u32
-        } else {
-            render_settings.adaptive_min_samples
-        }
-        .max(4);
-        lp.aov_data = d_aovs.as_ref().map_or(0, |s| dptr_f32(s, &stream));
-        lp.image = dptr_f32(&d_image, &stream);
-        lp.accumulation = d_accumulation.as_ref().map_or(0, |s| dptr_f32(s, &stream));
-        lp.albedo_aov = albedo_aov;
-        lp.normal_aov = normal_aov;
-        lp.depth_aov = depth_aov;
-        lp.primary_back_face_skip_exhausted = primary_back_face_skip_exhausted;
+        buffers.bind(&mut lp, &render_settings, &stream);
         // Distinct parameter slots let consecutive launches run without a host
         // upload/wait between samples. Reuse the slots only after the batch ends.
         let mut batch_params = vec![lp; MAX_BATCH_SAMPLES.min(render_settings.spp as usize)];
@@ -181,7 +114,7 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
                         render_settings.height,
                     )?;
                     let completed = start + i + 1;
-                    if d_adaptive.is_some()
+                    if buffers.d_adaptive.is_some()
                         && completed >= lp.adaptive_min_samples
                         && completed.is_multiple_of(16)
                     {
@@ -224,7 +157,7 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
                     && (completed == render_settings.spp
                         || last_preview.is_none_or(|t: std::time::Instant| t.elapsed() >= interval))
                 {
-                    let pixels = stream.clone_dtoh(&d_image).cuda()?;
+                    let pixels = stream.clone_dtoh(&buffers.d_image).cuda()?;
                     if !every_sample && completed < render_settings.spp {
                         // The snapshot owns its host memory. Let the GPU work on
                         // the next batch while Blender displays this completed one.
@@ -256,7 +189,7 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
         // sample — clip_start was set inside an unusually deep stack of
         // hidden geometry, and the affected pixels fell back to shading the
         // last back-face we hit. Emit one warn line so this isn't silent.
-        let back_face_warn: Vec<u32> = stream.clone_dtoh(&d_back_face_warn).cuda()?;
+        let back_face_warn: Vec<u32> = stream.clone_dtoh(&buffers.d_back_face_warn).cuda()?;
         if let Some(&n) = back_face_warn.first() {
             if n > 0 {
                 let spp = render_settings.spp.max(1) as f64;
@@ -305,7 +238,7 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
 
             let pixel_stride = 4 * mem::size_of::<f32>() as u32;
             let input_image = denoiser::Image2D {
-                data: dptr_f32(&d_image, &stream),
+                data: dptr_f32(&buffers.d_image, &stream),
                 width: w,
                 height: h,
                 row_stride: w * pixel_stride,
@@ -340,7 +273,7 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
             };
 
             let f3_stride = 3 * mem::size_of::<f32>() as u32;
-            let guide_albedo_img = d_albedo.as_ref().map(|s| denoiser::Image2D {
+            let guide_albedo_img = buffers.d_albedo.as_ref().map(|s| denoiser::Image2D {
                 data: dptr_f32(s, &stream),
                 width: w,
                 height: h,
@@ -348,7 +281,7 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
                 pixel_stride: f3_stride,
                 format: PixelFormat::Float3,
             });
-            let guide_normal_img = d_normal.as_ref().map(|s| denoiser::Image2D {
+            let guide_normal_img = buffers.d_normal.as_ref().map(|s| denoiser::Image2D {
                 data: dptr_f32(s, &stream),
                 width: w,
                 height: h,
@@ -383,13 +316,13 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
             drop((d_state, d_scratch, d_intensity_scratch, d_intensity));
             d_denoised
         } else {
-            d_image
+            buffers.d_image
         };
 
         // --- Readback ---
         let pixels: Vec<f32> = stream.clone_dtoh(&d_final).cuda()?;
-        let depth: Vec<f32> = stream.clone_dtoh(&d_depth).cuda()?;
-        let sample_counts = if let Some(buffer) = &d_adaptive {
+        let depth: Vec<f32> = stream.clone_dtoh(&buffers.d_depth).cuda()?;
+        let sample_counts = if let Some(buffer) = &buffers.d_adaptive {
             let data = stream.clone_dtoh(buffer).cuda()?;
             let counts: Vec<u32> = data
                 .as_chunks::<9>()
@@ -407,7 +340,7 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
             None
         };
         let mut aovs = std::collections::BTreeMap::new();
-        if let Some(data) = &d_aovs {
+        if let Some(data) = &buffers.d_aovs {
             let values: Vec<f32> = stream.clone_dtoh(data).cuda()?;
             aovs = scene.collect_aovs(
                 &values,

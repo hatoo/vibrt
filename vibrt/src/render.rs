@@ -1,7 +1,10 @@
 //! Rendering facade. Sessions own contexts; scenes own uploads; jobs own images.
 mod gpu_scene;
 mod job;
+mod job_buffers;
+mod light_uploads;
 mod lighting;
+mod material_uploads;
 mod mesh_uploads;
 mod sample_batches;
 mod session;

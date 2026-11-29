@@ -14,15 +14,15 @@ from types import SimpleNamespace
 
 
 def _needs_world_bake(world):
-    from . import exporter
+    from . import world_export
 
-    if exporter._world_sky_node(world) is not None:
+    if world_export._world_sky_node(world) is not None:
         return True
-    if exporter._detect_mix_world_camera_ray_split(world) is not None:
+    if world_export._detect_mix_world_camera_ray_split(world) is not None:
         return True
-    if exporter._detect_mix_world(world) is not None:
-        return bool(list(exporter._walk_world_for_sky_nodes(world)))
-    return exporter._world_needs_full_bake(world)
+    if world_export._detect_mix_world(world) is not None:
+        return bool(list(world_export._walk_world_for_sky_nodes(world)))
+    return world_export._world_needs_full_bake(world)
 
 
 @contextmanager
@@ -92,7 +92,7 @@ def prepare_scene_async(scene, *, cancel=lambda: False, log=print, width=None, h
     export fails before reaching the world. No Python threads access bpy.
     """
     import bpy
-    from . import exporter
+    from . import world_export
 
     if (width is None) != (height is None):
         raise ValueError("Specify both sky bake dimensions or neither")
@@ -102,7 +102,7 @@ def prepare_scene_async(scene, *, cancel=lambda: False, log=print, width=None, h
         yield lambda: None
         return
     bake_world = _needs_world_bake(scene.world)
-    portals = exporter._portal_emissions_to_bake(scene)
+    portals = world_export._portal_emissions_to_bake(scene)
     if not bake_world and not portals:
         yield lambda: None
         return
@@ -174,7 +174,7 @@ def run_worker(directory, *, context=None):
         context = ExportContext()
     import bpy
     import numpy as np
-    from . import exporter
+    from . import world_export
 
     request = json.loads((directory / "request.json").read_text(encoding="utf-8"))
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -192,14 +192,14 @@ def run_worker(directory, *, context=None):
         objects=[SimpleNamespace(type="MESH", material_slots=[SimpleNamespace(material=m)])
                  for m in data.materials],
     )
-    exporter.clear_sky_bake_cache(context=context)
+    world_export.clear_sky_bake_cache(context=context)
     # Preserve the exporter's distinct defaults: worlds use 2048x1024,
     # while portal skies use 1024x512. Tests can override both explicitly.
     resolution = {} if request["width"] is None else {
         "w": request["width"], "h": request["height"],
     }
-    exporter.prebake_sky_envmaps_for_world(world, **resolution, context=context)
-    exporter.prebake_portal_emissions_for_scene(scene, **resolution, context=context)
+    world_export.prebake_sky_envmaps_for_world(world, **resolution, context=context)
+    world_export.prebake_portal_emissions_for_scene(scene, **resolution, context=context)
     manifest = []
     for index, (key, (pixels, w, h, sun)) in enumerate(context.sky_maps.items()):
         np.save(directory / f"bake-{index}.npy", pixels, allow_pickle=False)
