@@ -1,15 +1,13 @@
-//! Per-render image buffers, sample scheduling, denoising and readback.
+//! Per-render sample scheduling and progress callbacks.
 use super::{
     gpu_scene::GpuScene,
     job_buffers::JobBuffers,
     sample_batches::{SampleBatches, MAX_BATCH_SAMPLES},
     types::{RenderOptions, RenderOutput},
-    upload::*,
 };
 use crate::{gpu_types::LaunchParams, CudaResultExt, Progress};
-use anyhow::{Context, Result};
-use cudarc::driver::{CudaSlice, DevicePtr};
-use optix::{denoiser, PixelFormat};
+use anyhow::Result;
+use cudarc::driver::DevicePtr;
 use std::{mem, time::Instant};
 
 /// A sampling job borrows an uploaded scene; all image buffers are job-local.
@@ -37,7 +35,6 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
         let render_settings = opts.settings(scene.settings)?;
         anyhow::ensure!(!progress.cancelled(), "render cancelled");
         let stream = scene.stream()?;
-        let cu_stream = stream.cu_stream() as optix_sys::CUstream;
         let t_buffers = Instant::now();
         let (t_prepare, context_time, ptx_time, pipeline_time, upload_time) = match preparation {
             Some((start, context)) => (
@@ -55,7 +52,6 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
                 Default::default(),
             ),
         };
-        let pixel_count = (render_settings.width * render_settings.height) as usize;
         let buffers = JobBuffers::new(&stream, &render_settings, opts.denoise, scene.aov_count())?;
         let progressive = progress.wants_preview();
         let mut lp = scene.launch_params(render_settings);
@@ -114,7 +110,7 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
                         render_settings.height,
                     )?;
                     let completed = start + i + 1;
-                    if buffers.d_adaptive.is_some()
+                    if buffers.adaptive_enabled()
                         && completed >= lp.adaptive_min_samples
                         && completed.is_multiple_of(16)
                     {
@@ -157,7 +153,7 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
                     && (completed == render_settings.spp
                         || last_preview.is_none_or(|t: std::time::Instant| t.elapsed() >= interval))
                 {
-                    let pixels = stream.clone_dtoh(&buffers.d_image).cuda()?;
+                    let pixels = buffers.preview(&stream)?;
                     if !every_sample && completed < render_settings.spp {
                         // The snapshot owns its host memory. Let the GPU work on
                         // the next batch while Blender displays this completed one.
@@ -184,179 +180,7 @@ impl<'scene, 'session> RenderJob<'scene, 'session> {
         drained?;
         progress.log(&format!("Render: {:.2?}", t0.elapsed()));
 
-        // Read back the camera-ray back-face skip counter. Non-zero means the
-        // camera ray hit > 4 back-facing surfaces in a row on at least one
-        // sample — clip_start was set inside an unusually deep stack of
-        // hidden geometry, and the affected pixels fell back to shading the
-        // last back-face we hit. Emit one warn line so this isn't silent.
-        let back_face_warn: Vec<u32> = stream.clone_dtoh(&buffers.d_back_face_warn).cuda()?;
-        if let Some(&n) = back_face_warn.first() {
-            if n > 0 {
-                let spp = render_settings.spp.max(1) as f64;
-                let est_pixels = (n as f64 / spp).round() as u64;
-                progress.log(&format!(
-                    "[vibrt] warn: camera-ray back-face skip exhausted its retry \
-                 cap on {n} samples (~{est_pixels} pixels at {spp} spp); \
-                 those pixels fall back to shading the last back-face. \
-                 Likely cause: clip_start lands the camera inside thick / \
-                 deeply-nested geometry."
-                ));
-            }
-        }
-
-        // --- Optional OptiX denoiser (AOV model, HDR float4, no guides) ---
-        let d_final = if opts.denoise {
-            progress.log("Denoising...");
-            let t_dn = std::time::Instant::now();
-            let w = render_settings.width;
-            let h = render_settings.height;
-
-            let denoiser = scene.denoiser()?;
-
-            let sizes = denoiser
-                .compute_memory_resources(w, h)
-                .context("denoiser sizes")?;
-            let d_state: CudaSlice<u8> = unsafe { stream.alloc(sizes.state_size) }.cuda()?;
-            let d_scratch: CudaSlice<u8> =
-                unsafe { stream.alloc(sizes.without_overlap_scratch_size) }.cuda()?;
-            let d_intensity_scratch: CudaSlice<u8> =
-                unsafe { stream.alloc(sizes.compute_intensity_size) }.cuda()?;
-            let d_intensity: CudaSlice<f32> = stream.alloc_zeros(1).cuda()?;
-            let d_denoised: CudaSlice<f32> = stream.alloc_zeros(pixel_count * 4).cuda()?;
-
-            denoiser
-                .setup(
-                    cu_stream,
-                    w,
-                    h,
-                    dptr_u8(&d_state, &stream),
-                    sizes.state_size,
-                    dptr_u8(&d_scratch, &stream),
-                    sizes.without_overlap_scratch_size,
-                )
-                .context("denoiser setup")?;
-
-            let pixel_stride = 4 * mem::size_of::<f32>() as u32;
-            let input_image = denoiser::Image2D {
-                data: dptr_f32(&buffers.d_image, &stream),
-                width: w,
-                height: h,
-                row_stride: w * pixel_stride,
-                pixel_stride,
-                format: PixelFormat::Float4,
-            };
-            let output_image = denoiser::Image2D {
-                data: dptr_f32(&d_denoised, &stream),
-                ..input_image
-            };
-
-            denoiser
-                .compute_intensity(
-                    cu_stream,
-                    &input_image,
-                    dptr_f32(&d_intensity, &stream),
-                    dptr_u8(&d_intensity_scratch, &stream),
-                    sizes.compute_intensity_size,
-                )
-                .context("denoiser compute_intensity")?;
-
-            let params = denoiser::DenoiserParams {
-                hdr_intensity: dptr_f32(&d_intensity, &stream),
-                blend_factor: 0.0,
-                hdr_average_color: 0,
-                temporal_mode_use_previous_layers: false,
-            };
-            let layer = denoiser::DenoiserLayer {
-                input: input_image,
-                output: output_image,
-                previous_output: None,
-            };
-
-            let f3_stride = 3 * mem::size_of::<f32>() as u32;
-            let guide_albedo_img = buffers.d_albedo.as_ref().map(|s| denoiser::Image2D {
-                data: dptr_f32(s, &stream),
-                width: w,
-                height: h,
-                row_stride: w * f3_stride,
-                pixel_stride: f3_stride,
-                format: PixelFormat::Float3,
-            });
-            let guide_normal_img = buffers.d_normal.as_ref().map(|s| denoiser::Image2D {
-                data: dptr_f32(s, &stream),
-                width: w,
-                height: h,
-                row_stride: w * f3_stride,
-                pixel_stride: f3_stride,
-                format: PixelFormat::Float3,
-            });
-            let guide = denoiser::DenoiserGuideLayer {
-                albedo: guide_albedo_img,
-                normal: guide_normal_img,
-                flow: None,
-            };
-
-            denoiser
-                .invoke(
-                    cu_stream,
-                    &params,
-                    dptr_u8(&d_state, &stream),
-                    sizes.state_size,
-                    &guide,
-                    &[layer],
-                    0,
-                    0,
-                    dptr_u8(&d_scratch, &stream),
-                    sizes.without_overlap_scratch_size,
-                )
-                .context("denoiser invoke")?;
-            stream.synchronize().cuda()?;
-            progress.log(&format!("Denoise: {:.2?}", t_dn.elapsed()));
-
-            // Keep scratch/state buffers alive until the stream has caught up.
-            drop((d_state, d_scratch, d_intensity_scratch, d_intensity));
-            d_denoised
-        } else {
-            buffers.d_image
-        };
-
-        // --- Readback ---
-        let pixels: Vec<f32> = stream.clone_dtoh(&d_final).cuda()?;
-        let depth: Vec<f32> = stream.clone_dtoh(&buffers.d_depth).cuda()?;
-        let sample_counts = if let Some(buffer) = &buffers.d_adaptive {
-            let data = stream.clone_dtoh(buffer).cuda()?;
-            let counts: Vec<u32> = data
-                .as_chunks::<9>()
-                .0
-                .iter()
-                .map(|p| p[8].to_bits())
-                .collect();
-            let mean = counts.iter().map(|&n| n as f64).sum::<f64>() / pixel_count as f64;
-            progress.log(&format!(
-                "Adaptive sampling: mean {mean:.1} spp (limit {})",
-                render_settings.spp
-            ));
-            Some(counts)
-        } else {
-            None
-        };
-        let mut aovs = std::collections::BTreeMap::new();
-        if let Some(data) = &buffers.d_aovs {
-            let values: Vec<f32> = stream.clone_dtoh(data).cuda()?;
-            aovs = scene.collect_aovs(
-                &values,
-                pixel_count,
-                render_settings.spp,
-                sample_counts.as_deref(),
-            );
-        }
-
-        Ok(RenderOutput {
-            aovs,
-            pixels,
-            depth,
-            width: render_settings.width,
-            height: render_settings.height,
-        })
+        buffers.finish(scene, &render_settings, opts.denoise, &stream, progress)
     }
 }
 
